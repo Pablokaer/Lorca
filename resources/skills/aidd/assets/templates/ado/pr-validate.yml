@@ -1,0 +1,81 @@
+# pr-validate.yml — Claude PR validation, for the TARGET REPOSITORIES.
+#
+# Unlike GitHub, Azure DevOps does not run a pipeline on a PR just because the file exists
+# in the repo: you have to wire up a **branch policy**. Setup, once per repo:
+#
+#   1) Copy this file into the target repo at `azure-pipelines/pr-validate.yml`.
+#   2) Pipelines → New pipeline → Azure Repos Git → the repo → Existing YAML → that path.
+#   3) Repos → Branches → target branch (main/dev) → ⋯ → Branch policies →
+#      Build validation → + → pick the pipeline → Trigger: Automatic →
+#      Policy requirement: Required (or Optional to only inform).
+#   4) Pipelines → Library → variable group `ai-loop` (or pipeline variables) with
+#      ANTHROPIC_API_KEY marked as secret, and grant this pipeline access to it.
+#
+# The verdict becomes the build status: REQUEST_CHANGES fails the validation and blocks the
+# merge for as long as the policy is Required.
+
+trigger: none          # runs via branch policy, not on push
+pr: none               # same: the policy triggers it, not the PR trigger
+
+variables:
+  - group: ai-loop
+
+pool:
+  vmImage: ubuntu-latest
+
+steps:
+  - checkout: self
+    fetchDepth: 0        # needs the history to diff against the target branch
+
+  - task: NodeTool@0
+    displayName: Node 20
+    inputs:
+      versionSpec: '20.x'
+
+  - script: npm install -g @anthropic-ai/claude-code
+    displayName: Install Claude Code CLI
+
+  - script: |
+      set -euo pipefail
+      target="${SYSTEM_PULLREQUEST_TARGETBRANCH:-}"
+      if [ -z "$target" ]; then
+        echo "No PR context (SYSTEM_PULLREQUEST_TARGETBRANCH empty) — nothing to validate."
+        exit 0
+      fi
+      target="${target#refs/heads/}"
+      git fetch --quiet origin "$target"
+      git diff "origin/$target...HEAD" > /tmp/pr.diff
+      head -c 50000 /tmp/pr.diff > /tmp/pr.trunc.diff
+      if [ ! -s /tmp/pr.trunc.diff ]; then
+        echo "Empty diff — vacuously approved."
+        exit 0
+      fi
+
+      prompt="You are a strict pull-request validator. Review the unified diff below.
+
+      Check, and report concrete findings (not vibes): correctness and edge cases;
+      security (injection, secrets, missing validation, unsafe defaults); error handling
+      and cleanup; tests for non-trivial logic (skip for static/no-test projects);
+      hygiene (debug leftovers, unrelated changes).
+
+      Write a concise review in markdown: a one-line summary, then specific findings as
+      \`file:line - issue - suggested fix\`.
+
+      On the VERY LAST line output exactly one of:
+      VERDICT: APPROVE
+      VERDICT: REQUEST_CHANGES
+
+      ----- DIFF -----
+      $(cat /tmp/pr.trunc.diff)"
+
+      claude -p "$prompt" --allowedTools Read,Grep,Glob --max-turns 8 \
+        --output-format text | tee /tmp/review.md
+
+      if grep -qiE '^VERDICT:\s*REQUEST_CHANGES' /tmp/review.md; then
+        echo "##vso[task.logissue type=error]Claude requested changes on this PR."
+        exit 1
+      fi
+      echo "Claude approved the PR."
+    displayName: Review the PR with Claude
+    env:
+      ANTHROPIC_API_KEY: $(ANTHROPIC_API_KEY)

@@ -1,0 +1,87 @@
+name: Orchestrator - repo audit
+
+# Keeps every repository of the project in the gate branch shape (main + dev + integrations).
+#
+# Why a schedule and not a trigger: Azure DevOps fires NO event when a repository is created.
+# There is no service hook, no webhook, no pipeline trigger for it. A repo made in the portal
+# is only ever noticed by a sweep, so a sweep on a timer is as close to event-driven as this
+# gets. The alternative - having a person remember - is the thing this replaces.
+#
+# It runs on Microsoft-hosted agents, so nobody's machine has to be on.
+#
+# Deliberately NOT scoped: LOOP_REPOS is a session concept (which repos a `cycle.ps1` run may
+# touch). This job is infrastructure and must reach the repo nobody selected - that is the
+# whole point. It is also why it only ever creates branches: it opens no PR, claims no work
+# item and touches no code.
+#
+# No git-setup, no Claude CLI, no toolchains: `repo-audit` talks to the REST API only. It
+# never clones and never pushes, so the agent needs nothing but Python.
+#
+# Variable library (Pipelines -> Library -> variable group "ai-loop"):
+#   ADO_PAT      PAT with Code (Read & write) + Project and Team (Read & write, for the
+#                policy step). Code (Read, write & manage) is needed only to repoint a stale
+#                default branch, which the audit reports and skips without it
+#   ADO_ORG      Organization
+#   ADO_PROJECT  Project
+#
+# Setup, once: Pipelines -> New pipeline -> Azure Repos Git -> this repo -> Existing YAML ->
+# /azure-pipelines/repo-audit.yml. The schedule below starts applying on the next save.
+
+trigger: none          # never on push: this is a sweep, not a build of this repo
+pr: none
+
+schedules:
+  - cron: "0 6 * * *"          # 06:00 UTC, daily
+    displayName: Daily repo shape sweep
+    branches:
+      include: [main]
+    always: true               # run even when nothing in this repo changed
+
+variables:
+  - group: ai-loop
+
+pool:
+  vmImage: ubuntu-latest
+
+jobs:
+  - job: audit
+    displayName: Repo shape sweep
+    # A sweep of a whole project is a couple of REST calls per repo. Anything past this is a
+    # hang, and the default (60 min) would just burn hosted minutes before saying so.
+    timeoutInMinutes: 15
+
+    steps:
+      - checkout: self
+        persistCredentials: false
+
+      - task: UsePythonVersion@0
+        displayName: Python 3.12
+        inputs:
+          versionSpec: '3.12'
+
+      # The gate has two halves and each one alone guards nothing: a policy on
+      # `refs/heads/dev` is inert until a repo has a `dev`, and a `dev` with no policy is a
+      # branch anyone can push to. This step is the policy half, and it is project-wide, so
+      # it also covers the repos that do not exist yet.
+      - script: |
+          set -euo pipefail
+          scripts/ado policy-ensure --project-wide --branch dev
+          scripts/ado policy-ensure --project-wide --branch integrations
+        displayName: Ensure the project-wide approval gates
+        env:
+          ADO_PAT:     $(ADO_PAT)
+          ADO_ORG:     $(ADO_ORG)
+          ADO_PROJECT: $(ADO_PROJECT)
+          LOOP_REPOS:  ''
+
+      # Exits non-zero when drift survives the fix (a default branch it lacks the scope to
+      # repoint, a ref update a policy rejected). That red run IS the alert - there is no
+      # other notification path - so do NOT add continueOnError here.
+      - script: scripts/ado repo-audit --fix
+        displayName: Bring every repository to the gate branch shape
+        env:
+          ADO_PAT:     $(ADO_PAT)
+          ADO_ORG:     $(ADO_ORG)
+          ADO_PROJECT: $(ADO_PROJECT)
+          # Explicitly empty: an inherited scope would silently skip the new repo this exists for.
+          LOOP_REPOS:  ''

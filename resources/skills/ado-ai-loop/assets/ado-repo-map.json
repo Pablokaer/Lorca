@@ -1,0 +1,9 @@
+{
+  "_comment": "Maps an Azure DevOps Area Path -> Azure Repo URL. The loop checks this file before falling back to the area path convention (2nd segment = repo name). Longest prefix wins, and a prefix only matches whole area segments: the key 'employees' covers 'employees\\Backend' but never the sibling area 'employeesBonus'. The area path separator is the backslash, which must be escaped in JSON.",
+  "_how_to_use": "Copy one of the lines below out of the example block, dropping the _example_ prefix. Keys starting with _ are ignored.",
+
+  "Experiments": "https://dev.azure.com/finperiti-ai/Experiments/_git/Experiments",
+
+  "_example_1": { "employees\\Backend": "https://dev.azure.com/finperiti/employees/_git/backend-api" },
+  "_example_2": { "employees\\Frontend": "https://dev.azure.com/finperiti/employees/_git/frontend-app" }
+}

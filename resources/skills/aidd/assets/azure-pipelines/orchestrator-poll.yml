@@ -1,0 +1,48 @@
+name: Orchestrator - poll ADO
+
+# Manual trigger only — no schedule, no run starts unless someone asks.
+# Finds work items tagged "ai-ready" and triggers the orchestrator-work pipeline
+# for each one (claiming the item first, so it isn't dispatched twice).
+#
+# Variable library (Pipelines → Library → variable group "ai-loop"):
+#   ADO_PAT              PAT with Work Items (R/W) + Build (R/Execute)  [secret]
+#   ADO_ORG              Organization
+#   ADO_PROJECT          Primary project
+#   ADO_PROJECTS         (optional) every project to poll, ';' separated. Absent = just
+#                        ADO_PROJECT, which is what this pipeline did before it existed.
+#   ADO_WORK_PIPELINE_ID Numeric id of the orchestrator-work pipeline
+#
+# To schedule it, add a `schedules:` block — deliberately absent.
+
+trigger: none
+pr: none
+
+variables:
+  - group: ai-loop
+
+pool:
+  vmImage: ubuntu-latest
+
+steps:
+  - checkout: self
+    persistCredentials: false
+
+  - task: UsePythonVersion@0
+    displayName: Python 3.12
+    inputs:
+      versionSpec: '3.12'
+
+  - script: scripts/ado poll
+    displayName: Poll ADO and dispatch the workers
+    env:
+      ADO_PAT:          $(ADO_PAT)
+      ADO_ORG:          $(ADO_ORG)
+      ADO_PROJECT:      $(ADO_PROJECT)
+      # Undefined in the variable group, this arrives as the literal "$(ADO_PROJECTS)";
+      # ado.py recognises an unexpanded macro and reads it as "not set" rather than as a
+      # project name, so the group needs no new variable until you want several projects.
+      ADO_PROJECTS:     $(ADO_PROJECTS)
+      ADO_PIPELINE_ID:  $(ADO_WORK_PIPELINE_ID)
+      ADO_PIPELINE_REF: $(Build.SourceBranchName)
+      READY_TAG:        ai-ready
+      WORKING_TAG:      ai-working

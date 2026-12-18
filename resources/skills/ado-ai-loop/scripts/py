@@ -1,0 +1,26 @@
+#!/usr/bin/env sh
+# Cross-platform Python 3 launcher for this repo's scripts.
+#
+# Neither interpreter name is portable: macOS has no `python` at all (removed in 12.3,
+# it ships `python3`), and a stock Windows install has no `python3` (it ships `python`
+# and `py`). So the name is resolved HERE, once, and every documented command goes
+# through this shim instead of hardcoding a guess:
+#
+#     scripts/py scripts/validate_pr_ado.py --no-vote
+#     scripts/py -m pytest scripts/test_ado.py -q
+#
+# `scripts/ado` is the shorthand for the one script that gets called constantly.
+# PowerShell has its own resolver (.claude/commands/python-resolve.ps1) because it
+# cannot execute an extensionless shell script on Windows.
+#
+# A candidate is only accepted if it actually RUNS: on Windows `python3` can exist as
+# the Microsoft Store stub, which resolves on PATH and then fails at startup.
+for c in python3 python py; do
+    if command -v "$c" >/dev/null 2>&1 &&
+       "$c" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)' >/dev/null 2>&1; then
+        exec "$c" "$@"
+    fi
+done
+echo "No Python 3.8+ interpreter found (tried python3, python, py)." >&2
+echo "Install Python 3 and put it on PATH: macOS 'brew install python', Windows python.org." >&2
+exit 1

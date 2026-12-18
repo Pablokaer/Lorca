@@ -1,0 +1,9 @@
+#!/usr/bin/env sh
+# Shorthand for `scripts/py scripts/local_context.py`: detects the Azure Repos remote of the
+# git clone you are in and scopes the loop to it. Typical use, from inside the clone:
+#
+#     eval "$("$SKILL_DIR/scripts/local-env" --shell)"
+#
+# Works from any directory: the path is resolved from $0, not from cwd.
+dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 1
+exec "$dir/py" "$dir/local_context.py" "$@"

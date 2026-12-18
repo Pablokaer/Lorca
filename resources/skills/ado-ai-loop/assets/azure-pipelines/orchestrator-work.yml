@@ -1,0 +1,188 @@
+name: Orchestrator - work ADO item
+
+# Runs the AI loop against the Azure Repo configured for the work item.
+# Triggered by orchestrator-poll or manually (Run pipeline → parameters).
+#
+# Variable library (Pipelines → Library → variable group "ai-loop"):
+#   ANTHROPIC_API_KEY  Claude key (or CLAUDE_CODE_OAUTH_TOKEN)      [mark as secret]
+#   ADO_PAT            PAT: Code (R/W), Pull Request Contribute,
+#                           Work Items (R/W), Build (R/Execute)     [mark as secret]
+#   ADO_ORG            Organization (e.g. finperiti)
+#   ADO_PROJECT        Primary project (e.g. employees). The `project` parameter below
+#                      overrides it per run, which is how the poll sends a run at the board
+#                      the item actually came from.
+#
+# IMPORTANT: secret variables are NOT expanded as the $(VAR) macro inside scripts.
+# Every secret reference here is made by mapping it into `env:` and using $VAR in the shell.
+#
+# The same rule applies to `${{ parameters.* }}`: it is a compile-time textual substitution,
+# so its value is pasted into the bash source before any shell parses it — quoting a
+# `${{ }}` expression does not help. Since these parameters come from a work item's
+# description (an attacker with board write access, not pipeline access), every parameter
+# used in a `script:` body is mapped into that step's `env:` block and dereferenced as a
+# quoted shell variable ("$ISSUE", "$REPO_URL"), never spliced in as `${{ parameters.* }}`.
+
+trigger: none
+pr: none
+
+parameters:
+  - name: issue
+    displayName: 'Work item (e.g. ADO-42)'
+    type: string
+  - name: repo_url
+    displayName: 'Repo URL (empty = resolve via the area path)'
+    type: string
+    default: ''
+  - name: project
+    displayName: 'Project the work item lives in (empty = ADO_PROJECT)'
+    type: string
+    default: ''
+
+variables:
+  - group: ai-loop
+  - name: buildLogUrl
+    value: '$(System.TeamFoundationCollectionUri)$(System.TeamProject)/_build/results?buildId=$(Build.BuildId)'
+
+pool:
+  vmImage: ubuntu-latest
+
+steps:
+  - checkout: self
+    persistCredentials: false
+
+  # With several projects configured, the item this run was dispatched for may live in any
+  # of them, and every `scripts/ado` call below reads ADO_PROJECT. Overriding the variable
+  # once here is what points the whole run at the right board.
+  #
+  # The value is mapped into env: and used as a quoted shell variable, never spliced in as
+  # `${{ parameters.* }}` — same rule as every other parameter in this file, because it too
+  # can originate from a work item. The pattern check is the second half of that: the value
+  # ends up inside a `##vso[...]` logging command, so anything that is not a plain project
+  # name is refused rather than echoed.
+  - script: |
+      set -euo pipefail
+      if [ -z "${ITEM_PROJECT:-}" ]; then
+        echo "No project parameter: this run stays on the variable group's project."
+        exit 0
+      fi
+      # `tr -cd` keeps only the characters a project name may contain (spaces included:
+      # "AI Agents" is a real one) and deletes everything else, newlines among them. If
+      # anything was deleted, the value was not a plain project name and never reaches the
+      # logging command below — where a newline would start a second ##vso instruction.
+      CLEAN=$(printf '%s' "$ITEM_PROJECT" | tr -cd 'A-Za-z0-9._ -')
+      if [ "$CLEAN" != "$ITEM_PROJECT" ]; then
+        echo "Refusing the project parameter: it is not a plain project name." >&2
+        exit 1
+      fi
+      echo "##vso[task.setvariable variable=ADO_PROJECT]$ITEM_PROJECT"
+      echo "This run works in project $ITEM_PROJECT."
+    displayName: Point this run at the work item's project
+    env:
+      ITEM_PROJECT: ${{ parameters.project }}
+
+  - task: UseDotNet@2
+    displayName: .NET 10
+    inputs:
+      version: '10.x'
+
+  - task: NodeTool@0
+    displayName: Node 20
+    inputs:
+      versionSpec: '20.x'
+
+  - task: UsePythonVersion@0
+    displayName: Python 3.12
+    inputs:
+      versionSpec: '3.12'
+
+  - script: npm install -g @anthropic-ai/claude-code
+    displayName: Install Claude Code CLI
+
+  - script: scripts/ado git-setup
+    displayName: Configure git credential (Azure Repos)
+    env:
+      ADO_PAT: $(ADO_PAT)
+      ADO_ORG: $(ADO_ORG)
+      ADO_PROJECT: $(ADO_PROJECT)
+
+  # The poll claims before dispatching, but a manual run of this pipeline does not: without
+  # this the item stays ai-ready while being worked and the next poll works it again.
+  - script: scripts/ado claim "$ISSUE"
+    displayName: Claim the work item (ai-ready → ai-working)
+    env:
+      ISSUE: ${{ parameters.issue }}
+      ADO_PAT: $(ADO_PAT)
+      ADO_ORG: $(ADO_ORG)
+      ADO_PROJECT: $(ADO_PROJECT)
+
+  - script: scripts/ado fetch "$ISSUE"
+    displayName: Fetch work item → ISSUE.md
+    env:
+      ISSUE: ${{ parameters.issue }}
+      ADO_PAT: $(ADO_PAT)
+      ADO_ORG: $(ADO_ORG)
+      ADO_PROJECT: $(ADO_PROJECT)
+
+  - script: |
+      set -euo pipefail
+      url="${REPO_URL:-}"
+      if [ -z "$url" ]; then
+        url="$(scripts/ado resolve "$ISSUE" --url-only)"
+      fi
+      echo "##vso[task.setvariable variable=TARGET_REPO]$url"
+      echo "Target repo: $url"
+    displayName: Resolve Azure Repo
+    env:
+      ISSUE: ${{ parameters.issue }}
+      REPO_URL: ${{ parameters.repo_url }}
+      ADO_PAT: $(ADO_PAT)
+      ADO_ORG: $(ADO_ORG)
+      ADO_PROJECT: $(ADO_PROJECT)
+
+  - script: |
+      set -euo pipefail
+      claude -p "/work-issue $ISSUE $TARGET_REPO" \
+        --dangerously-skip-permissions \
+        --max-turns 60 \
+        --output-format json
+    displayName: Run the AI loop
+    env:
+      ISSUE: ${{ parameters.issue }}
+      TARGET_REPO: $(TARGET_REPO)
+      ANTHROPIC_API_KEY: $(ANTHROPIC_API_KEY)
+      # If authenticating by subscription instead of an API key, add
+      # CLAUDE_CODE_OAUTH_TOKEN to the variable group and uncomment the line below.
+      # CLAUDE_CODE_OAUTH_TOKEN: $(CLAUDE_CODE_OAUTH_TOKEN)
+      ADO_PAT: $(ADO_PAT)
+      ADO_ORG: $(ADO_ORG)
+      ADO_PROJECT: $(ADO_PROJECT)
+
+  # The item leaves ai-working and goes to its done state as soon as the PR exists — the
+  # loop's part is over. The merge (completionOptions.transitionWorkItems) finds it already
+  # there; a rejection is what reopens it, via ado.py pr-triage.
+  - script: scripts/ado finish "$ISSUE" --tag ai-in-review
+    displayName: Release the work item (PR in review)
+    condition: succeeded()
+    env:
+      ISSUE: ${{ parameters.issue }}
+      ADO_PAT: $(ADO_PAT)
+      ADO_ORG: $(ADO_ORG)
+      ADO_PROJECT: $(ADO_PROJECT)
+
+  # Without this step, a failing run leaves the item stuck in ai-working forever.
+  - script: |
+      extra=""
+      if [ "${ADO_REQUEUE_ON_FAILURE:-}" = "1" ]; then extra="--requeue"; fi
+      scripts/ado fail "$ISSUE" \
+        --reason "The loop run failed (build $(Build.BuildId))." \
+        --log-url "$(buildLogUrl)" $extra
+    displayName: Release the work item (failure)
+    condition: failed()
+    env:
+      ISSUE: ${{ parameters.issue }}
+      ADO_PAT: $(ADO_PAT)
+      ADO_ORG: $(ADO_ORG)
+      ADO_PROJECT: $(ADO_PROJECT)
+      # Set ADO_REQUEUE_ON_FAILURE=1 in the variable group to requeue as ai-ready
+      # instead of marking ai-failed (watch out for failure loops).
+      ADO_REQUEUE_ON_FAILURE: $(ADO_REQUEUE_ON_FAILURE)

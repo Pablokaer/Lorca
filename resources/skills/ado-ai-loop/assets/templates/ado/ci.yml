@@ -1,0 +1,174 @@
+# ci.yml — the build/test gate, for the TARGET REPOSITORIES (.NET + Cake Frosting).
+#
+# All build, test and validation logic lives in the Cake Frosting project (C#), not in this
+# file. The YAML does four things and nothing more: check out, install the SDK the repo
+# pins, restore the local tools, and hand over to the `CI` target. What
+# `dotnet run --project <build project> -- --target=CI` does on your machine is exactly what
+# runs here — there is no second implementation of the build, in YAML, free to drift from it.
+#
+# This is the generic version of a pipeline already in production in this organization:
+# `cicd/azure-pipelines-ci.yml` in the **Auth** (CentralLogin) repo, whose setup document
+# (`cicd/azure-devops-setup.md`) is worth reading before wiring a new repo up. A repo that
+# already has its own CI does NOT need this file.
+#
+# Setup, once per repo:
+#
+#   0) Organization Settings → Parallel jobs → Microsoft-hosted must show at least 1, or every
+#      run dies before the first step with "No hosted parallelism has been purchased or
+#      granted". It is a billing setting; no YAML works around it.
+#   1) Copy this file into the target repo (e.g. `azure-pipelines/ci.yml`, or next to the
+#      build project as `cicd/azure-pipelines-ci.yml`) and set `cakeProject` below — the one
+#      line that changes per repo.
+#   2) The repo needs three things to exist, and they are checked by the first step below
+#      rather than left to fail one task at a time:
+#        - `global.json`, at the ROOT, committed (not gitignored) — it pins the SDK, which is
+#          what makes the local build and the CI build the same build:
+#              { "sdk": { "version": "10.0.301", "rollForward": "latestFeature" } }
+#        - `.config/dotnet-tools.json` — the local tool manifest (`dotnet new tool-manifest`).
+#        - the Cake Frosting project named in `cakeProject`, exposing a `CI` target.
+#   3) Pipelines → New pipeline → Azure Repos Git → **the product repo** → Existing YAML →
+#      that path. Point it at the product repo, never at the orchestrator repo this template
+#      ships in: that checks out a tree with no .NET in it, and the first thing you see is
+#      "Failed to find global.json at and inside path: /home/vsts/work/1/s".
+#   4) PRs: Azure Repos does honour the `pr:` trigger below for its own repos, but a red run
+#      only *blocks* a merge when it is also a policy: Repos → Branches → <branch> → ⋯ →
+#      Branch policies → Build validation → + → this pipeline → Trigger: Automatic →
+#      Policy requirement: Required. That is what puts CI next to the human vote on the PR.
+#
+# Nothing here needs a secret: no variable group, and the checkout drops the agent's git
+# credential — the least-privilege equivalent of GitHub's `permissions: contents: read`.
+
+name: $(Date:yyyyMMdd)$(Rev:.r)
+
+trigger:
+  branches:
+    include: [main, dev]        # the gate branches; trim to the ones the repo has
+
+pr:
+  branches:
+    include: [main, dev]
+
+variables:
+  # The one line to edit per repo — e.g. cicd/CentralLogin.Build
+  - name: cakeProject
+    value: cicd/YourProduct.Build
+  # Configuration of the build project itself, not of the product (that is the Cake script's
+  # business, like everything else it does).
+  - name: buildConfiguration
+    value: Release
+  - name: DOTNET_NOLOGO
+    value: 'true'
+  - name: DOTNET_CLI_TELEMETRY_OPTOUT
+    value: 'true'
+  # Hosted agents are discarded after every run, so the global package folder starts empty.
+  # Pointing it at the pipeline workspace is what lets the Cache@2 task below restore it.
+  - name: NUGET_PACKAGES
+    value: $(Pipeline.Workspace)/.nuget/packages
+  # Where the test reports land. The Cake script does not have to know about it: MSBuild reads
+  # environment variables as properties, so exporting VSTestLogger/VSTestResultsDirectory on
+  # the Cake step is enough to get .trx files out of it untouched.
+  - name: testResultsDirectory
+    value: $(Build.SourcesDirectory)/artifacts/test-results
+
+pool:
+  vmImage: ubuntu-latest        # Cake Frosting is cross-platform; windows-latest works too
+
+jobs:
+  - job: ci
+    displayName: Build and test
+    # A CI run that has not finished by now is hung. The default (60 min) would just burn
+    # hosted minutes before saying so; raise it for a repo that also builds container images.
+    timeoutInMinutes: 45
+
+    steps:
+      - checkout: self
+        persistCredentials: false
+        fetchDepth: 0           # full history: versioning and diff-based targets need it
+
+      # Preflight, not build logic. The tasks below fail with messages that do not say which
+      # of their prerequisites is missing — "Failed to find global.json at and inside path:
+      # /home/vsts/work/1/s" reads the same whether the file was never committed or the
+      # pipeline is pointed at the wrong repository, which is the likelier of the two: this
+      # template ships inside the orchestrator repo, so creating the pipeline from THAT repo
+      # instead of copying the file into the product repo checks out a tree with no .NET in
+      # it at all. So: name the repo, list what is missing, stop.
+      - script: |
+          set -u
+          echo "Repository: $BUILD_REPOSITORY_NAME    branch: $BUILD_SOURCEBRANCHNAME"
+          missing=0
+          for f in global.json .config/dotnet-tools.json; do
+            if [ ! -f "$f" ]; then
+              echo "##vso[task.logissue type=error]Missing $f at the root of $BUILD_REPOSITORY_NAME"
+              missing=1
+            fi
+          done
+          if [ ! -d "$CAKE_PROJECT" ]; then
+            echo "##vso[task.logissue type=error]cakeProject '$CAKE_PROJECT' is not a directory in $BUILD_REPOSITORY_NAME"
+            missing=1
+          fi
+          if [ "$missing" -ne 0 ]; then
+            echo "Checked out tree:"
+            ls -A
+            echo "If that listing is not the product repo, the pipeline is attached to the wrong"
+            echo "repository — this file belongs in the product repo, not in the orchestrator."
+            exit 1
+          fi
+          echo "Preflight OK."
+        displayName: Preflight (SDK pin, tool manifest, Cake project)
+        env:
+          CAKE_PROJECT: $(cakeProject)
+
+      - task: UseDotNet@2
+        displayName: Install the pinned .NET SDK
+        inputs:
+          packageType: sdk
+          useGlobalJson: true   # the equivalent of setup-dotnet's global-json-file
+          # No global.json and you don't want to pin? Drop it from the preflight loop above
+          # and swap `useGlobalJson` for an explicit `version: 10.0.x`. Pinning is worth
+          # keeping: it is what stops a hosted agent's SDK upgrade from becoming a CI failure
+          # nobody caused.
+
+      # Keyed on the files that can change the resolved package graph. Add
+      # `Directory.Packages.props` to the key in a repo that uses Central Package Management.
+      # The restoreKeys fallback still gives a warm cache when only one package version moved.
+      - task: Cache@2
+        displayName: Cache NuGet packages
+        inputs:
+          key: 'nuget | "$(Agent.OS)" | .config/dotnet-tools.json | **/*.csproj'
+          restoreKeys: |
+            nuget | "$(Agent.OS)"
+          path: $(NUGET_PACKAGES)
+
+      - script: dotnet --info
+        displayName: SDK diagnostics
+
+      - script: dotnet tool restore
+        displayName: Restore local tools
+
+      # All build/test/validation logic lives in Cake Frosting, not YAML.
+      - script: dotnet run --project "$(cakeProject)" --configuration $(buildConfiguration) -- --target=CI
+        displayName: Run CI pipeline (Cake)
+        env:
+          VSTestLogger: trx
+          VSTestResultsDirectory: $(testResultsDirectory)
+
+      # Surfacing, not logic: the CI target writes these reports, the two tasks below put them
+      # in the run's Tests and Code coverage tabs. They run even when CI failed — a failed
+      # run's test report is precisely the one worth reading — and neither turns a result red
+      # on its own. Drop whichever one the CI target produces nothing for.
+      - task: PublishTestResults@2
+        displayName: Publish test results
+        condition: succeededOrFailed()
+        inputs:
+          testResultsFormat: VSTest
+          testResultsFiles: '$(testResultsDirectory)/**/*.trx'
+          mergeTestResults: true
+          failTaskOnFailedTests: false        # the Cake target already failed the run
+          failTaskOnMissingResultsFile: false
+          testRunTitle: '$(Build.Repository.Name) $(Build.BuildNumber)'
+
+      - task: PublishCodeCoverageResults@2
+        displayName: Publish code coverage
+        condition: succeededOrFailed()
+        inputs:
+          summaryFileLocation: '$(Build.SourcesDirectory)/**/coverage.cobertura.xml'

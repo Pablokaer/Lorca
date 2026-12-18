@@ -1,0 +1,31 @@
+appId: dev.lorca.app
+productName: Lorca
+directories:
+  buildResources: build
+files:
+  - out/**
+  - package.json
+extraResources:
+  - from: resources
+    to: resources
+asarUnpack:
+  - node_modules/node-pty/**
+mac:
+  target: [dmg, zip]   # zip is what auto-update downloads on macOS
+  category: public.app-category.developer-tools
+  hardenedRuntime: true
+  gatekeeperAssess: false
+  entitlements: build/entitlements.mac.plist
+  entitlementsInherit: build/entitlements.mac.plist
+  # Notarization is switched on by the release workflow when Apple credentials are present.
+  notarize: false
+win:
+  target: nsis
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+linux:
+  target: AppImage
+  category: Development
+# Local builds do not publish. The release workflow sets provider/owner/repo from the GitHub repository.
+publish: null

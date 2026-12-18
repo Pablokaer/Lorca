@@ -1,0 +1,150 @@
+name: Orchestrator - CI $(Date:yyyyMMdd)$(Rev:.r)
+
+# CI for THIS repository (the orchestrator itself) — Python and PowerShell, no .NET.
+#
+# Two branches exist here, and they mean different things:
+#   dev   where work lands, via a reviewed PR
+#   main  what has passed CI. Nothing is pushed to it by hand — the last step of this
+#         pipeline fast-forwards it to the `dev` commit that just went green.
+#
+# All the checking logic lives in `scripts/ci.py`, not in this file. The YAML installs Python,
+# installs the pinned dev requirements and calls `scripts/ci`. That is the point: `scripts/ci`
+# is what a person runs before pushing, so the gate on `main` and the gate on somebody's
+# laptop are the same code and cannot drift apart. Adding a check means editing the script,
+# never this file. `scripts/ci --list` shows the targets.
+#
+# Setup, once:
+#   0) Organization Settings → Parallel jobs → Microsoft-hosted must show at least 1, or every
+#      run dies before the first step with "No hosted parallelism has been purchased or
+#      granted". It is a billing setting; no YAML works around it.
+#   1) Pipelines → New pipeline → Azure Repos Git → this repo → Existing Azure Pipelines YAML
+#      file → branch `dev` → `/azure-pipelines/ci.yml` → Save (not Run). Rename it
+#      "Orchestrator - CI". It starts triggering on its own: the triggers are below.
+#   2) The promote step pushes to `main`, so give the build identity the right to:
+#      Project Settings → Repositories → this repo → Security → user
+#      "<Project> Build Service (<Org>)" → **Contribute: Allow**.
+#   3) `main` must NOT have a branch policy that requires a pull request, or the push is
+#      rejected. Review by PR happens on the way into `dev`; `main` is a record of what
+#      passed, not a place anyone commits to.
+#   4) Optional but recommended: Repos → Branches → `dev` → ⋯ → Branch policies →
+#      Build validation → + → this pipeline → Trigger: Automatic → Required. The `pr:` trigger
+#      below already runs it on every PR; the policy is what makes a red run *block* the merge.
+#
+# No secrets, no variable group: every check runs against the checked-out tree and talks to
+# nothing. The one credential in play is the agent's own git token, kept for the promote step.
+
+trigger:
+  branches:
+    include:
+      - dev
+
+# `main` is deliberately absent: the only commit that ever lands there is one this pipeline
+# just proved green on `dev`. Building it again would test the same tree twice.
+
+pr:
+  branches:
+    include:
+      - dev
+
+variables:
+  - name: pythonVersion
+    value: '3.12'
+  # Where scripts/ci writes the JUnit report that the publish step picks up.
+  - name: testResultsDirectory
+    value: $(Build.SourcesDirectory)/artifacts/test-results
+
+pool:
+  vmImage: ubuntu-latest
+
+jobs:
+  - job: ci
+    displayName: Checks
+    # The suite is 211 unit tests and a handful of parse checks — seconds, not minutes. Ten
+    # minutes is already a hang; the 60-minute default would just burn hosted minutes first.
+    timeoutInMinutes: 15
+
+    steps:
+      # persistCredentials keeps the System.AccessToken in the local git config, which is what
+      # lets the promote step at the end push to `main`. Nothing before that step needs it.
+      - checkout: self
+        fetchDepth: 0        # the promote step has to prove a fast-forward against main
+        fetchTags: false
+        displayName: Checkout
+        persistCredentials: true
+
+      - task: UsePythonVersion@0
+        displayName: Python $(pythonVersion)
+        inputs:
+          versionSpec: $(pythonVersion)
+
+      # Hardcoding `python` is correct HERE and nowhere else: the task above just put the
+      # chosen interpreter on PATH under that name. The repo's rule against a hardcoded
+      # interpreter is about its own scripts, and `scripts/ci --target portability` is what
+      # enforces it.
+      - script: python -m pip install --upgrade pip && python -m pip install -r requirements-dev.txt
+        displayName: Install the pinned dev requirements
+
+      # The whole build, in one call. --strict turns a SKIP into a failure, so a check that
+      # could not run (PSScriptAnalyzer missing, PyYAML missing) can never be mistaken for a
+      # check that passed.
+      - script: scripts/ci --strict --results-dir "$(testResultsDirectory)"
+        displayName: Run the checks (scripts/ci)
+
+      - task: PublishTestResults@2
+        displayName: Publish test results
+        condition: succeededOrFailed()
+        inputs:
+          testResultsFormat: JUnit          # pytest --junitxml
+          testResultsFiles: '$(testResultsDirectory)/pytest.xml'
+          mergeTestResults: true
+          failTaskOnFailedTests: false      # scripts/ci already failed the run
+          failTaskOnMissingResultsFile: false
+          testRunTitle: 'Orchestrator $(Build.BuildNumber)'
+
+      # =================================================================================
+      # Promote — dev -> main
+      # =================================================================================
+      # Last step on purpose: `succeeded()` means every check above passed.
+      #
+      # The condition also demands a real push to `dev`. A PR build runs from
+      # refs/pull/<id>/merge, whose merge commit is not on any branch, so a PR can never
+      # promote — only the commit that lands on `dev` after the PR is completed does.
+      #
+      # This does not trigger CI again: the trigger only includes `dev`.
+      #
+      # An alternative, if you ever want a human vote in front of `main` instead of an
+      # automatic push: drop this step and run `scripts/ado promote --repo <this repo>
+      # --head dev --base main`, which opens a promotion PR with auto-complete and waits for
+      # an approval. That is a policy decision, not a technical one.
+      - script: |
+          set -euo pipefail
+          git fetch --no-tags --force origin '+refs/heads/main:refs/remotes/origin/main'
+
+          head=$(git rev-parse HEAD)
+          main=$(git rev-parse refs/remotes/origin/main)
+
+          if [ "$head" = "$main" ]; then
+            echo "main is already at $head. Nothing to promote."
+            exit 0
+          fi
+
+          # Refuse a divergence instead of forcing it. Commits on main that dev does not have
+          # mean somebody worked on main directly, and resolving that is a decision for a
+          # person, not for CI.
+          if ! git merge-base --is-ancestor "$main" HEAD; then
+            echo "##vso[task.logissue type=error]main ($main) is not an ancestor of dev ($head): the branches diverged. Merge main into dev, then push again."
+            exit 1
+          fi
+
+          echo "Fast-forwarding main: $main -> $head"
+          # No --force: a plain push is rejected if main moved to something unrelated between
+          # the fetch above and now, which is the wanted outcome for that race.
+          git push origin HEAD:refs/heads/main
+          echo "main now at $head."
+        displayName: Promote dev to main (fast-forward)
+        condition: >-
+          and(
+            succeeded(),
+            eq(variables['Build.SourceBranch'], 'refs/heads/dev'),
+            ne(variables['Build.Reason'], 'PullRequest')
+          )
